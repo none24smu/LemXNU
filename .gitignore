@@ -1,0 +1,19 @@
+# Apple's and the vendor's files: bring your own
+/firmware/
+/rootfs/
+/device/
+*.img
+*.dmg
+*.dtb
+
+# fetched or built
+/kernel/xnu/
+/kernel/deps/
+/kernel/out/
+/kernel/logs/
+/toolchain/
+/upstream/
+/userland/out/
+/userland/overlay/
+/.venv/
+__pycache__/

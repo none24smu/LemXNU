@@ -1,0 +1,7 @@
+#!/bin/bash
+# Stand-in for Apple's closed iig: the macOS 11.0 SDK ships its output for this very XNU generation.
+D="$(cd "$(dirname "$0")/../.." && pwd)"
+while [ $# -gt 0 ]; do case "$1" in --def) def=$2; shift 2;; --header) hdr=$2; shift 2;; --impl) impl=$2; shift 2;; --) break;; *) shift;; esac; done
+n=$(basename "$def" .iig); src=$D/MacOSX11.0.sdk/System/Library/Frameworks/Kernel.framework/Versions/A/Headers/DriverKit/$n.h
+if [ -f "$src" ]; then cp "$src" "$hdr"; else echo "iig: no header for $n" >&2; echo "/* $n: none */" > "$hdr"; fi
+if [ -f "$D/iig-impl/$n.iig.cpp" ]; then cp "$D/iig-impl/$n.iig.cpp" "$impl"; else echo "/* $n: no implementation */" > "$impl"; fi

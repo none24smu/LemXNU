@@ -1,0 +1,12 @@
+diff --git a/hfs_encodings/hfs_encodings.c b/hfs_encodings/hfs_encodings.c
+index fb93b72..2e2e674 100644
+--- a/hfs_encodings/hfs_encodings.c
++++ b/hfs_encodings/hfs_encodings.c
+@@ -43,6 +43,7 @@
+ #include <libkern/OSKextLibPrivate.h>
+ 
+ #include "hfs_encodings.h"
++#include "hfs_encodings_internal.h"
+ #include "../core/hfs_macos_defs.h"
+ 
+ lck_grp_t * encodinglst_lck_grp;

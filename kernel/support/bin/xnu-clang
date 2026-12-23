@@ -1,0 +1,10 @@
+#!/bin/bash
+# Stock clang as XNU 6153's armv7k cross compiler: drops Apple-only flags, links with ld64.
+HB="$(cd "$(dirname "$0")" && pwd)"
+case "$(basename "$0")" in *++) drv=clang++; extra=(-fno-use-cxa-atexit);; *) drv=clang; extra=();; esac
+args=(-mllvm -disable-atexit-based-global-dtor-lowering)
+for a in "$@"; do case "$a" in
+  -enable-trivial-auto-var-init-zero*|-mwatchos-version-min=*|-fapple-kext-vtable-verify|-Werror|-Werror=*|-Weverything|-pedantic-errors) ;;
+  *) args+=("$a");; esac; done
+for a in "$@"; do [[ $a == *.s ]] && extra+=(-mcpu=cortex-a7 -mfpu=neon-vfpv4); done
+exec "$drv" -include "$HB/../../hostinc/xnu_clang_compat.h" -target armv7k-apple-watchos6.3 -Qunused-arguments --ld-path="$HB/ld64" -w "${extra[@]}" "${args[@]}"

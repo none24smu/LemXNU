@@ -1,0 +1,10 @@
+kernel/patches and the files in kernel/src and kernel/support that come from or modify Apple's sources are under the Apple Public Source License 2.0
+(kernel/APPLE_LICENSE).
+
+These files are based on HakiOS (https://github.com/oosexgang/hackios-xnu-kernel), under its MIT licence (LICENSES/MIT-HakiOS) where not Apple's:
+  kernel/src/bsd/kern/kern_minimac.c
+  kernel/src/iokit/Kernel/LEMXPlatform.cpp, MiniAMFI.cpp, MiniAppleKeyStore.cpp
+  kernel/src/osfmk/minicrypto/
+  kernel/support/iig-impl/
+
+The hardware sequences of the drivers follow the MediaTek Linux 4.4 kernel for the MT6739.

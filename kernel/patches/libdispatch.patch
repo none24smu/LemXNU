@@ -1,0 +1,101 @@
+diff --git a/src/firehose/firehose_buffer.c b/src/firehose/firehose_buffer.c
+index db0db52..350c7ad 100644
+--- a/src/firehose/firehose_buffer.c
++++ b/src/firehose/firehose_buffer.c
+@@ -81,6 +81,11 @@ static void _dispatch_firehose_gate_wait(dispatch_gate_t l, uint32_t flags);
+ #include "os/firehose_buffer_private.h"
+ #include "firehose_buffer_internal.h"
+ #include "firehose_inline_internal.h"
++/* LEMX: 32-bit ARM has these fields 64 bits wide; ldrexd/strexd do them */
++#undef os_atomic_load
++#define os_atomic_load(p, m) os_atomic_load_wide(p, m)
++#undef os_atomic_store
++#define os_atomic_store(p, v, m) os_atomic_store_wide(p, v, m)
+ #else
+ #include "internal.h"
+ #include "firehose.h" // MiG
+@@ -898,7 +903,7 @@ firehose_buffer_stream_chunk_install(firehose_buffer_t fb,
+ 		// event needs to be placed at the beginning of the chunk in addition to
+ 		// the first actual tracepoint.
+ 		state.fss_atomic_state =
+-				os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++				os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ 
+ 		if (likely(!state.fss_loss)) {
+ 			ft = firehose_buffer_chunk_init(fc, ask, privptr, thread, NULL, 0);
+@@ -921,7 +926,7 @@ firehose_buffer_stream_chunk_install(firehose_buffer_t fb,
+ 			uint64_t loss_start, loss_end;
+ 
+ 			// ensure we can see the start stamp
+-			(void)os_atomic_load2o(fbs, fbs_state.fss_atomic_state, acquire);
++			(void)os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, acquire);
+ 			loss_start = fbs->fbs_loss_start;
+ 			fbs->fbs_loss_start = 0; // reset under fss_gate
+ 			loss_end = mach_continuous_time();
+@@ -959,7 +964,7 @@ firehose_buffer_stream_chunk_install(firehose_buffer_t fb,
+ 		// the allocator gave up - just clear the allocator and waiter bits and
+ 		// increment the loss count
+ 		state.fss_atomic_state =
+-				os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++				os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ 		if (!state.fss_timestamped) {
+ 			fbs->fbs_loss_start = mach_continuous_time();
+ 
+@@ -1256,7 +1261,7 @@ firehose_buffer_tracepoint_reserve_wait_for_chunks_from_logd(firehose_buffer_t f
+ 	// first wait for our bank to have space, if needed
+ 	if (unlikely(!ask->is_bank_ok)) {
+ 		state.fbs_atomic_state =
+-				os_atomic_load2o(fbb, fbb_state.fbs_atomic_state, relaxed);
++				os_atomic_load_wide(&(fbb)->fbb_state.fbs_atomic_state, relaxed);
+ 		while (!firehose_buffer_bank_try_reserve_slot(fb, for_io, &state)) {
+ 			if (ask->quarantined) {
+ 				__FIREHOSE_CLIENT_THROTTLED_DUE_TO_HEAVY_LOGGING__(fb, for_io,
+@@ -1334,7 +1339,7 @@ firehose_buffer_tracepoint_reserve_slow(firehose_buffer_t fb,
+ #endif // KERNEL
+ 
+ 	state.fbs_atomic_state =
+-			os_atomic_load2o(fbb, fbb_state.fbs_atomic_state, relaxed);
++			os_atomic_load_wide(&(fbb)->fbb_state.fbs_atomic_state, relaxed);
+ 	reserved = firehose_buffer_bank_try_reserve_slot(fb, for_io, &state);
+ 
+ #ifndef KERNEL
+diff --git a/src/firehose/firehose_inline_internal.h b/src/firehose/firehose_inline_internal.h
+index 9487ff5..b940ccf 100644
+--- a/src/firehose/firehose_inline_internal.h
++++ b/src/firehose/firehose_inline_internal.h
+@@ -181,7 +181,7 @@ firehose_buffer_stream_flush(firehose_buffer_t fb, firehose_stream_t stream)
+ 	long result;
+ 
+ 	old_state.fss_atomic_state =
+-			os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++			os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ 	ref = old_state.fss_current;
+ 	if (!ref || ref == FIREHOSE_STREAM_STATE_PRISTINE) {
+ 		// there is no installed page, nothing to flush, go away
+@@ -265,7 +265,7 @@ firehose_buffer_tracepoint_reserve(firehose_buffer_t fb, uint64_t stamp,
+ 
+ 	// cannot use os_atomic_rmw_loop2o, _page_try_reserve does a store
+ 	old_state.fss_atomic_state =
+-			os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++			os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ 	for (;;) {
+ 		new_state = old_state;
+ 
+@@ -319,7 +319,7 @@ firehose_buffer_tracepoint_reserve(firehose_buffer_t fb, uint64_t stamp,
+ 			waited = true;
+ 
+ 			old_state.fss_atomic_state =
+-					os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++					os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ #else
+ 			if (likely(reliable)) {
+ 				new_state.fss_allocator |= FIREHOSE_GATE_RELIABLE_WAITERS_BIT;
+@@ -460,7 +460,7 @@ firehose_buffer_stream_signal_waiting_for_logd(firehose_buffer_t fb,
+ 	firehose_buffer_stream_t fbs = &fb->fb_header.fbh_stream[stream];
+ 
+ 	state.fss_atomic_state =
+-			os_atomic_load2o(fbs, fbs_state.fss_atomic_state, relaxed);
++			os_atomic_load_wide(&(fbs)->fbs_state.fss_atomic_state, relaxed);
+ 	if (!state.fss_timestamped) {
+ 		fbs->fbs_loss_start = mach_continuous_time();
+ 
