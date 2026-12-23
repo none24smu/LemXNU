@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""The watch over USB while watchOS runs (kernel: bsd/dev/lemxusb.c, watch: userland/lemxshd.c).
+  w listen [FILE]        the live log, also into FILE (kernel/logs/live.log); goes on across restarts of the watch
+  w '!ping' | '!battery' | '!tap 60 150' | '!button' | '!fastboot' | '!reset' ...       the kernel's own answers
+  w ls PATH | run PATH ARGS | log on | log off | rm PATH | ...                          the helper's
+  w get PATH [LOCAL] | w put LOCAL PATH [MODE]"""
+import os, struct, sys, time
+from pathlib import Path
+ROOT = Path(__file__).resolve().parent.parent
+V = ROOT.parent / 'mtkclient/.venv/bin/python'
+if V.exists() and Path(sys.prefix) != V.parent.parent: os.execv(V, [str(V), __file__] + sys.argv[1:])
+import usb.core, usb.util
+ID = dict(idVendor=0x0e8d, idProduct=0x4c58)
+
+def find(wait):
+    t = time.time() + wait
+    while True:
+        try: d = usb.core.find(**ID)
+        except usb.core.USBError: d = None
+        if d is not None or time.time() > t: return d
+        time.sleep(0.5)
+
+def ask(d, line, data=b'', timeout=20000):
+    usb.util.claim_interface(d, 1)
+    try:
+        while True:
+            try: d.read(0x82, 512, 20)          # what an earlier question left
+            except usb.core.USBError: break
+        d.write(2, line.encode() + (b'' if line.startswith('!') else b'\n'), 5000)
+        for i in range(0, len(data), 512): d.write(2, data[i:i + 512], 20000)
+        b = b''
+        while True:
+            while len(b) < 4: b += bytes(d.read(0x82, 16384, timeout))
+            n = struct.unpack('<I', b[:4])[0]; b = b[4:]
+            if n == 0: return
+            while len(b) < n: b += bytes(d.read(0x82, 16384, timeout))
+            yield b[:n]; b = b[n:]
+    finally: usb.util.release_interface(d, 1)
+
+def listen(path):
+    with open(path, 'ab') as f:
+        while True:
+            d = find(1e9)
+            try:
+                usb.util.claim_interface(d, 0)
+                f.write(f'\n=== {time.strftime("%F %T")} the watch is there\n'.encode())
+                while True:
+                    try: b = bytes(d.read(0x81, 16384, 1000))
+                    except usb.core.USBTimeoutError: continue
+                    f.write(b); f.flush(); sys.stdout.buffer.write(b); sys.stdout.flush()
+            except usb.core.USBError as e:
+                f.write(f'\n=== {time.strftime("%F %T")} gone ({e})\n'.encode()); f.flush(); usb.util.dispose_resources(d); time.sleep(1)
+
+a = sys.argv[1:]
+if not a or a[0] in ('-h', '--help'): sys.exit(__doc__)
+if a[0] == 'listen': listen(a[1] if len(a) > 1 else ROOT / 'kernel/logs/live.log')
+d = find(float(os.environ.get('W_WAIT', 3)))
+if d is None: sys.exit('the watch is not there (no 0e8d:4c58 on USB)')
+if a[0] == 'get':
+    b = b''.join(ask(d, 'get ' + a[1]))
+    if len(a) > 2: open(a[2], 'wb').write(b); print(len(b), 'bytes')
+    else: sys.stdout.buffer.write(b)
+elif a[0] == 'put':
+    b = open(a[1], 'rb').read()
+    for x in ask(d, f'put {len(b)} {a[3] if len(a) > 3 else oct(os.stat(a[1]).st_mode & 0o777)[2:]} {a[2]}', b): sys.stdout.buffer.write(x)
+else:
+    for x in ask(d, ' '.join(a)): sys.stdout.buffer.write(x); sys.stdout.flush()
