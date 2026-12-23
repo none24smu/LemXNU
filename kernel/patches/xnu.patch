@@ -1,0 +1,1033 @@
+diff --git a/Makefile b/Makefile
+index 64822cd..8e79510 100644
+--- a/Makefile
++++ b/Makefile
+@@ -117,8 +117,8 @@ installsrc:
+ 
+ else ifeq ($(RC_ProjectName),xnu_tests)
+ 
+-export SYSCTL_HW_PHYSICALCPU := $(shell /usr/sbin/sysctl -n hw.physicalcpu)
+-export SYSCTL_HW_LOGICALCPU  := $(shell /usr/sbin/sysctl -n hw.logicalcpu)
++export SYSCTL_HW_PHYSICALCPU := $(shell nproc)
++export SYSCTL_HW_LOGICALCPU  := $(shell nproc)
+ MAKEJOBS := --jobs=$(shell expr $(SYSCTL_HW_LOGICALCPU) + 1)
+ 
+ default: install
+@@ -150,8 +150,8 @@ endif
+ # CPUs. If the system does not support SMT, use N+1.
+ # If MAKEJOBS or -jN is passed on the make line, that takes precedence.
+ #
+-export SYSCTL_HW_PHYSICALCPU := $(shell /usr/sbin/sysctl -n hw.physicalcpu)
+-export SYSCTL_HW_LOGICALCPU  := $(shell /usr/sbin/sysctl -n hw.logicalcpu)
++export SYSCTL_HW_PHYSICALCPU := $(shell nproc)
++export SYSCTL_HW_LOGICALCPU  := $(shell nproc)
+ MAKEJOBS := --jobs=$(shell expr $(SYSCTL_HW_LOGICALCPU) + 1)
+ 
+ TOP_TARGETS =								\
+diff --git a/SETUP/config/doconf b/SETUP/config/doconf
+index 8e2a5a1..63e749e 100755
+--- a/SETUP/config/doconf
++++ b/SETUP/config/doconf
+@@ -1,4 +1,4 @@
+-#!/bin/csh -f
++#!/usr/bin/env -S csh -f
+ set path = ($path .)
+ ######################################################################
+ # HISTORY
+diff --git a/SETUP/newvers b/SETUP/newvers
+index a1035e2..55e4722 100755
+--- a/SETUP/newvers
++++ b/SETUP/newvers
+@@ -1,4 +1,4 @@
+-#!/bin/sh -
++#!/bin/bash -
+ #
+ # Mach Operating System
+ # Copyright (c) 1990 Carnegie-Mellon University
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 99c4f51..1f5025e 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -539,3 +539,10 @@ bsd/tests/copyio_tests.c		optional config_xnupost
+ bsd/tests/pmap_test_sysctl.c		optional config_xnupost
+ 
+ bsd/net/skywalk_stubs.c				standard
++
++bsd/kern/kern_minimac.c	standard
++bsd/dev/lemxdisk.c	standard
++bsd/dev/lemxmmc.c	standard
++bsd/dev/lemxtouch.c	standard
++bsd/dev/lemxtouch_hw.c	standard
++bsd/dev/lemxusb.c	standard
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 758c358..731df39 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -116,9 +116,42 @@ mmread(dev_t dev, struct uio *uio)
+ 	return mmrw(dev, uio, UIO_READ);
+ }
+ 
++#ifdef ARM_BOARD_CONFIG_MT6739
++/* LEMX: boot-arg nulllog=1 shows on the console what programs write to /dev/null, where launchd points their errors */
++extern int printf(const char *, ...);
++extern void proc_selfname(char *, int);
++extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++static void
++lemx_null_say(struct uio *uio)
++{
++	static int on = -1;
++	char text[401], name[32] = "?";
++	int n;
++
++	if (on == -1) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("nulllog", &v, sizeof(v));
++		on = v != 0;
++	}
++	while (on && (n = (int)MIN(uio_resid(uio), 400)) > 0) {
++		if (uiomove(text, n, uio) != 0) {
++			break;
++		}
++		text[n] = 0;
++		proc_selfname(name, sizeof(name));
++		printf("[%s] %s%s", name, text, text[n - 1] == '\n' ? "" : "\n");
++	}
++}
++#endif
++
+ int
+ mmwrite(dev_t dev, struct uio *uio)
+ {
++#ifdef ARM_BOARD_CONFIG_MT6739
++	if (minor(dev) == 2) {
++		lemx_null_say(uio);
++	}
++#endif
+ 	return mmrw(dev, uio, UIO_WRITE);
+ }
+ 
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 887cb45..f0f855b 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -572,6 +572,10 @@ bsd_init(void)
+ 	 * Initialize the MAC Framework
+ 	 */
+ 	mac_policy_initbsd();
++	{
++		extern void minimac_policy_init(void);  /* LEMX: AMFI and Sandbox stand-ins */
++		minimac_policy_init();
++	}
+ 
+ #if defined (__i386__) || defined (__x86_64__)
+ 	/*
+diff --git a/bsd/kern/imageboot.c b/bsd/kern/imageboot.c
+index 207d1fe..c387325 100644
+--- a/bsd/kern/imageboot.c
++++ b/bsd/kern/imageboot.c
+@@ -472,7 +472,7 @@ authenticate_root_with_img4(const char *rootpath)
+ 		goto out;
+ 	}
+ 
+-	rv = img4_get_trusted_external_payload(&i4, &i4pl, IMG4_ENVIRONMENT_PPL, NULL, NULL);
++	rv = img4_get_trusted_external_payload(&i4, &i4pl, IMG4_ENVIRONMENT_PLATFORM, NULL, NULL);
+ 	if (rv) {
+ 		AUTHPRNT("failed to validate root image %s: %d", rootpath, rv);
+ 	}
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index 4a9fbc3..c21d11f 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -268,6 +268,15 @@ cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed)
+ 	if (p->p_csflags & CS_HARD) {
+ 		retval = 1;
+ 	} else {
++#ifdef ARM_BOARD_CONFIG_MT6739
++		/* LEMX: our copy of the shared cache has two patched pages. A program that reads one must not lose its entitlements for it:
++		 * Carousel's connections were all refused, and tried again without end. */
++		proc_unlock(p);
++		if (cs_killed) {
++			*cs_killed = FALSE;
++		}
++		return 0;
++#endif
+ 		if (p->p_csflags & CS_VALID) {
+ 			p->p_csflags &= ~CS_VALID;
+ 			cs_procs_invalidated++;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index a5704a7..07e2367 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4952,6 +4952,23 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
+ 		imgp->ip_envc++;
+ 	}
++#ifdef ARM_BOARD_CONFIG_MT6739
++	/* LEMX: boot-arg oslog=PART: programs whose path has PART in it say their os_log on standard error (see nulllog) */
++	{
++		char part[32] = "";
++		if (PE_parse_boot_argn("oslog", part, sizeof(part)) && strnstr(imgp->ip_strings, part, MAXPATHLEN) != NULL) {
++			static const char *const more[] = { "OS_ACTIVITY_DT_MODE=1", "ACTIVITY_LOG_STDERR=1", "OS_ACTIVITY_MODE=debug" };
++			for (unsigned n = 0; n < sizeof(more) / sizeof(more[0]); n++) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(more[n]), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				imgp->ip_envc++;
++			}
++		}
++	}
++#endif
++
+ 
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+diff --git a/bsd/kern/makekdebugevents.py b/bsd/kern/makekdebugevents.py
+index 73b2db4..3802929 100755
+--- a/bsd/kern/makekdebugevents.py
++++ b/bsd/kern/makekdebugevents.py
+@@ -1,4 +1,4 @@
+-#!/usr/bin/python
++#!/usr/bin/python3
+ #
+ # This script scans the trace.codes file, containing a mapping of event id to
+ # event name for all events, and writes to stdout a C declaration for a table
+@@ -15,24 +15,24 @@ if (len(sys.argv) < 2):
+ trace_code_file = sys.argv[1]
+ 
+ # regular expression pattern to match <hex_id> <string>
+-id_name_pattern = re.compile('0x([0-9a-fA-F]+)\s+([^\s]*)')
++id_name_pattern = re.compile(r'0x([0-9a-fA-F]+)\s+([^\s]*)')
+ code_table = []
+ 
+ # scan file to generate internal table
+ with open(trace_code_file, 'rt') as codes:
+     for line in codes:
+-	m = id_name_pattern.match(line)
+-	if m:
++        m = id_name_pattern.match(line)
++        if m:
+             code_table += [(int(m.group(1),base=16), m.group(2))]
+ 
+ # emit typedef:
+-print "typedef struct {"
+-print "        uint32_t   id;"
+-print "        const char *name;"
+-print "} kd_event_t;"
++print("typedef struct {")
++print("        uint32_t   id;")
++print("        const char *name;")
++print("} kd_event_t;")
+ # emit structure declaration and sorted initialization:
+-print "kd_event_t kd_events[] = {"
++print("kd_event_t kd_events[] = {")
+ for mapping in sorted(code_table, key=lambda x: x[0]):
+-        print "        {0x%x, \"%s\"}," % mapping
+-print "};"
++        print("        {0x%x, \"%s\"}," % mapping)
++print("};")
+ 
+diff --git a/bsd/kern/makesyscalls.sh b/bsd/kern/makesyscalls.sh
+index ffdacf9..daff84d 100755
+--- a/bsd/kern/makesyscalls.sh
++++ b/bsd/kern/makesyscalls.sh
+@@ -1,4 +1,4 @@
+-#! /bin/sh -
++#!/bin/bash -
+ #	@(#)makesyscalls.sh	8.1 (Berkeley) 6/10/93
+ # $FreeBSD: src/sys/kern/makesyscalls.sh,v 1.60 2003/04/01 01:12:24 jeff Exp $
+ #
+diff --git a/bsd/miscfs/devfs/reproto.sh b/bsd/miscfs/devfs/reproto.sh
+index 97f9010..8e2d5b9 100755
+--- a/bsd/miscfs/devfs/reproto.sh
++++ b/bsd/miscfs/devfs/reproto.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ #
+ # This used to be a shell script, but had to become more sophisticated
+ # to allow for KNF function definitions.  So rewrote in perl, but wrapped
+diff --git a/bsd/pthread/pthread_shims.c b/bsd/pthread/pthread_shims.c
+index 86e618e..b75f1c5 100644
+--- a/bsd/pthread/pthread_shims.c
++++ b/bsd/pthread/pthread_shims.c
+@@ -313,6 +313,11 @@ psynch_wait_wakeup(uintptr_t kwq, struct ksyn_waitq_element *kwe,
+ void
+ pthread_init(void)
+ {
++	if (!pthread_functions) {
++		/* LEMX: the pthread kext is linked into the kernel (libpthread_kext.a) */
++		extern kern_return_t pthread_start(void *ki, void *d);
++		(void)pthread_start(NULL, NULL);
++	}
+ 	if (!pthread_functions) {
+ 		panic("pthread kernel extension not loaded (function table is NULL).");
+ 	}
+diff --git a/bsd/sys/make_posix_availability.sh b/bsd/sys/make_posix_availability.sh
+index 3fb652b..e6470ec 100755
+--- a/bsd/sys/make_posix_availability.sh
++++ b/bsd/sys/make_posix_availability.sh
+@@ -1,4 +1,4 @@
+-#! /bin/sh -
++#!/bin/bash -
+ #
+ # Copyright (c) 2010 Apple Inc. All rights reserved.
+ #
+diff --git a/bsd/vfs/vnode_if.sh b/bsd/vfs/vnode_if.sh
+index c88ebe1..07ed378 100755
+--- a/bsd/vfs/vnode_if.sh
++++ b/bsd/vfs/vnode_if.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh -
++#!/bin/bash -
+ copyright='
+ /*
+  * Copyright (c) 2000-2019 Apple Inc. All rights reserved.
+diff --git a/config/MASTER b/config/MASTER
+index f0900b3..48a3f0f 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -698,7 +698,7 @@ options		CONFIG_SCHED_GRRR		# <config_sched_grrr>
+ options		CONFIG_SCHED_GRRR_CORE		# <config_sched_grrr>
+ options		CONFIG_SCHED_MULTIQ		# <config_sched_multiq>
+ options		CONFIG_SCHED_TIMESHARE_CORE	# <config_sched_traditional,config_sched_multiq>
+-options		CONFIG_CLUTCH			# <config_clutch>
++#options		CONFIG_CLUTCH			# <config_clutch>
+ 
+ options		CONFIG_SCHED_IDLE_IN_PLACE	# <config_sched_idle_in_place>
+ options		CONFIG_SCHED_SFI		# <config_sched_sfi>
+diff --git a/config/generate_linker_aliases.sh b/config/generate_linker_aliases.sh
+index 45c7700..3ae86b2 100755
+--- a/config/generate_linker_aliases.sh
++++ b/config/generate_linker_aliases.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ 
+ set -e
+ 
+diff --git a/config/generate_linker_exports.sh b/config/generate_linker_exports.sh
+index 3308705..e546cad 100755
+--- a/config/generate_linker_exports.sh
++++ b/config/generate_linker_exports.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ 
+ set -e
+ 
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index d72b900..8bed90a 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -3616,7 +3616,7 @@ IOPMrootDomain::handleQueueSleepWakeUUID(OSObject *obj)
+ 	OSString    *str = NULL;
+ 
+ 	if (kOSBooleanFalse == obj) {
+-		handlePublishSleepWakeUUID(NULL);
++		handlePublishSleepWakeUUID(false);
+ 	} else if ((str = OSDynamicCast(OSString, obj))) {
+ 		// This branch caches the UUID for an upcoming sleep/wake
+ 		if (queuedSleepWakeUUIDString) {
+@@ -6834,6 +6834,11 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 
+ 	// Conditions that prevent idle and demand system sleep.
+ 
++#ifdef ARM_BOARD_CONFIG_MT6739
++	/* LEMX: this kernel cannot put the watch to sleep. Tried all the same, it left everybody waiting for an answer, and the button's
++	 * press was lost. The screen still goes off. */
++	return false;
++#endif
+ 	do {
+ 		if (userDisabledAllSleep) {
+ 			err = kPMUserDisabledAllSleep; // 1. user-space sleep kill switch
+diff --git a/iokit/Kernel/IOUserServer.cpp b/iokit/Kernel/IOUserServer.cpp
+index df4172f..3969585 100644
+--- a/iokit/Kernel/IOUserServer.cpp
++++ b/iokit/Kernel/IOUserServer.cpp
+@@ -402,6 +402,7 @@ IMPL(IOMemoryDescriptor, CreateMapping)
+ 	return ret;
+ }
+ 
++#ifdef IOMemoryDescriptor_PrepareForDMA_Args /* later DriverKit has it in IODMACommand */
+ kern_return_t
+ IMPL(IOMemoryDescriptor, PrepareForDMA)
+ {
+@@ -445,6 +446,7 @@ IMPL(IOMemoryDescriptor, PrepareForDMA)
+ 
+ 	return ret;
+ }
++#endif
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *  * * * * * * * * * * * * * * * * * * * */
+ 
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2b14eda..39b2cd3 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -38,5 +38,16 @@ const char * gIOKernelConfigTables =
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 0:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = LEMXPlatform;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = 'com_apple_filesystems_hfs';"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOMatchCategory' = 'com_apple_filesystems_hfs';"
+     "   }"
+     ")";
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 11514d8..4236cec 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -381,6 +381,11 @@ IOOFPathMatching( const char * path, char * buf, int maxLen )
+ static int didRam = 0;
+ enum { kMaxPathBuf = 512, kMaxBootVar = 128 };
+ 
++extern "C" dev_t lemxdisk_root(void);
++extern "C" void lemxmmc_test(void);
++extern "C" void lemxtouch_init(void);
++extern "C" void lemxusb_init(void);
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -488,6 +493,20 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++	lemxmmc_test();
++	lemxtouch_init();
++	lemxusb_init();
++	/* LEMX: rd=ld0, the disk of bsd/dev/lemxdisk.c */
++	if (strcmp(rdBootVar, "ld0") == 0) {
++		*root = lemxdisk_root();
++		if (*root >= 0) {
++			strlcpy(rootName, "ld0", rootNameSize);
++			IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++			*oflags = 0;
++			goto iofrootx;
++		}
++	}
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
+diff --git a/iokit/conf/files b/iokit/conf/files
+index 48db7be..f9b0f96 100644
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -130,3 +130,9 @@ iokit/Families/IOSystemManagement/IOWatchDogTimer.cpp	optional iokitcpp
+ iokit/Kernel/IOPerfControl.cpp		optional iokitcpp
+ 
+ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp
++
++iokit/Kernel/LEMXPlatform.cpp			optional iokitcpp
++iokit/Kernel/LEMXDisplay.cpp			optional iokitcpp
++iokit/Kernel/LEMXBattery.cpp			optional iokitcpp
++iokit/Kernel/MiniAppleKeyStore.cpp		optional iokitcpp
++iokit/Kernel/MiniAMFI.cpp		optional iokitcpp
+diff --git a/libkern/conf/files.arm b/libkern/conf/files.arm
+index 28a08b0..8b13789 100644
+--- a/libkern/conf/files.arm
++++ b/libkern/conf/files.arm
+@@ -1,3 +1 @@
+-libkern/zlib/arm/inffastS.s			optional zlib
+-libkern/zlib/arm/adler32vec.s		optional zlib
+ 
+diff --git a/libsyscall/xcodescripts/mach_install_mig.sh b/libsyscall/xcodescripts/mach_install_mig.sh
+index 0761c11..1d48b5c 100755
+--- a/libsyscall/xcodescripts/mach_install_mig.sh
++++ b/libsyscall/xcodescripts/mach_install_mig.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh -xe
++#!/bin/bash -xe
+ #
+ # Copyright (c) 2010 Apple Inc. All rights reserved.
+ #
+diff --git a/makedefs/MakeInc.cmd b/makedefs/MakeInc.cmd
+index 0c8420d..ee4ff57 100644
+--- a/makedefs/MakeInc.cmd
++++ b/makedefs/MakeInc.cmd
+@@ -39,11 +39,11 @@ endif
+ ifeq ($(VERBOSE),YES)
+ 	_v =
+ 	_vstdout =
+-	XCRUN = /usr/bin/xcrun -verbose
++	XCRUN = xcrun -verbose
+ else
+ 	_v = @
+ 	_vstdout = > /dev/null
+-	XCRUN = /usr/bin/xcrun
++	XCRUN = xcrun
+ endif
+ 
+ VERBOSE_GENERATED_MAKE_FRAGMENTS = NO
+@@ -154,7 +154,7 @@ SUPPORTED_PLATFORMS := MacOSX DriverKit $(SUPPORTED_SIMULATOR_PLATFORMS) $(SUPPO
+ # Platform-specific tools
+ ifneq ($(filter $(SUPPORTED_EMBEDDED_PLATFORMS),$(PLATFORM)),)
+ ifeq ($(EMBEDDED_DEVICE_MAP),)
+-	export EMBEDDED_DEVICE_MAP := $(shell $(XCRUN) -sdk $(SDKROOT) -find embedded_device_map)
++	export EMBEDDED_DEVICE_MAP := /bin/true
+ endif
+ EDM_DBPATH ?= $(PLATFORMPATH)/usr/local/standalone/firmware/device_map.db
+ endif
+@@ -194,9 +194,9 @@ DIRNAME = /usr/bin/dirname
+ TR = /usr/bin/tr
+ TOUCH = /usr/bin/touch
+ SLEEP = /bin/sleep
+-AWK = /usr/bin/awk
++AWK = awk
+ SED = /usr/bin/sed
+-PLUTIL = /usr/bin/plutil
++PLUTIL = plutil
+ 
+ #
+ # Command to generate host binaries. Intentionally not
+@@ -218,7 +218,7 @@ ifeq ($(HOST_GM4),)
+ 	export HOST_GM4		:= $(shell $(XCRUN) -sdk $(HOST_SDKROOT) -find gm4)
+ endif
+ ifeq ($(HOST_CODESIGN),)
+-	export HOST_CODESIGN	:= /usr/bin/codesign
++	export HOST_CODESIGN	:= codesign
+ endif
+ ifeq ($(HOST_CODESIGN_ALLOCATE),)
+ 	export HOST_CODESIGN_ALLOCATE	:= $(shell $(XCRUN) -sdk $(HOST_SDKROOT) -find codesign_allocate)
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index a1030c3..91c2c79 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -24,7 +24,7 @@ SUPPORTED_KERNEL_CONFIGS = RELEASE DEVELOPMENT DEBUG PROFILE KASAN
+ SUPPORTED_X86_64_MACHINE_CONFIGS = NONE
+ SUPPORTED_X86_64H_MACHINE_CONFIGS = NONE
+ 
+-SUPPORTED_ARM_MACHINE_CONFIGS = S7002 T8002 T8004
++SUPPORTED_ARM_MACHINE_CONFIGS = S7002 T8002 T8004 MT6739
+ SUPPORTED_ARM64_MACHINE_CONFIGS = T7000 T7001 S8000 S8001 T8010 T8011 BCM2837
+ 
+ 
+@@ -58,6 +58,7 @@ MACHINE_FLAGS_ARM64_S8000 = -DARM64_BOARD_CONFIG_S8000
+ MACHINE_FLAGS_ARM64_S8001 = -DARM64_BOARD_CONFIG_S8001
+ MACHINE_FLAGS_ARM_T8002 = -DARM_BOARD_CONFIG_T8002
+ MACHINE_FLAGS_ARM_T8004 = -DARM_BOARD_CONFIG_T8004
++MACHINE_FLAGS_ARM_MT6739 = -DARM_BOARD_CONFIG_MT6739
+ MACHINE_FLAGS_ARM64_T8010 = -DARM64_BOARD_CONFIG_T8010 -mcpu=hurricane
+ MACHINE_FLAGS_ARM64_T8011 = -DARM64_BOARD_CONFIG_T8011 -mcpu=hurricane
+ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
+@@ -218,7 +219,7 @@ BUILD_STATIC_LINK := 1
+ 
+ endif
+ 
+-ARCH_FLAGS_ARM		  = -arch $(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)
++ARCH_FLAGS_ARM = -arch armv7k
+ ARCH_FLAGS_ARM64	  = -arch $(ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG)
+ 
+ #
+@@ -651,8 +652,8 @@ LDFLAGS_KERNEL_EXPORTS   =   \
+ #
+ # Default runtime libraries to be linked with the kernel
+ #
+-LD_KERNEL_LIBS	   = -lcc_kext
+-LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
++LD_KERNEL_LIBS	   = -Wl,-lcc_kext
++LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel -lpthread_kext -Wl,-force_load,$(SDKROOT)/usr/local/lib/kernel/libhfs.a
+ 
+ #
+ # DTrace support
+diff --git a/makedefs/MakeInc.top b/makedefs/MakeInc.top
+index dd1070e..e1d5611 100644
+--- a/makedefs/MakeInc.top
++++ b/makedefs/MakeInc.top
+@@ -263,7 +263,7 @@ endif
+ # $(warning TARGET_CONFIGS_ALIASES is $(TARGET_CONFIGS_ALIASES))
+ # $(warning ALIAS_CONFIGS is $(ALIAS_CONFIGS))
+ 
+-MEMORY_SIZE := $(shell /usr/sbin/sysctl -n hw.memsize)
++MEMORY_SIZE := $(shell awk '/MemTotal/{printf "%d", $$2*1024}' /proc/meminfo)
+ 
+ # Assume LTO scaling by default, unless it is being explicitly passed on the command-line
+ LARGE_BUILD_FOOTPRINT := $(if $(BUILD_LTO),$(BUILD_LTO),1)
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 4c25645..57d8268 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -113,7 +113,7 @@ extern void set_bp_ret(void);
+ #endif
+ 
+ #if INTERRUPT_MASKED_DEBUG
+-boolean_t interrupt_masked_debug = 1;
++boolean_t interrupt_masked_debug = 0;            /* LEMX: a check for developers, a panic for the wearer */
+ uint64_t interrupt_masked_timeout = 0xd0000;
+ #endif
+ 
+@@ -440,6 +440,7 @@ arm_init(
+ 		interrupt_masked_debug = 0;
+ 	}
+ 
++	interrupt_masked_debug = 0;
+ 	PE_parse_boot_argn("interrupt_masked_debug_timeout", &interrupt_masked_timeout, sizeof(interrupt_masked_timeout));
+ #endif
+ 
+diff --git a/osfmk/arm/arm_vm_init.c b/osfmk/arm/arm_vm_init.c
+index 08788e1..8abeae2 100644
+--- a/osfmk/arm/arm_vm_init.c
++++ b/osfmk/arm/arm_vm_init.c
+@@ -574,6 +574,17 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		*(tte + 3) = pa_to_tte((ptp_phys + 0xC00)) | ARM_TTE_TYPE_TABLE;
+ 	}
+ 
++	/*
++	 * LEMX: the firmware's memory in the middle of ours (0x54400000 to 0x54800000: vm_resident.c gives none of its
++	 * pages out) is not mapped either: the processor must not even look at ATF's ahead of time.
++	 */
++	if (gPhysBase + mem_size > 0x54800000) {
++		for (unsigned int mb = 0; mb < 4; mb++) {
++			cpu_tte[ttenum(gVirtBase + (0x54400000 - gPhysBase) + (mb << 20))] = ARM_TTE_TYPE_FAULT;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)&cpu_tte[ttenum(gVirtBase + (0x54400000 - gPhysBase))], 4 * sizeof(tt_entry_t));
++	}
++
+ 	set_mmu_ttb(cpu_ttep);
+ 	set_mmu_ttb_alternate(cpu_ttep);
+ 	flush_mmu_tlb();
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+index b433dd6..ac05c61 100644
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -527,6 +527,9 @@ ml_check_interrupts_disabled_duration(thread_t thread)
+ 	uint64_t start;
+ 	uint64_t now;
+ 
++	if (!interrupt_masked_debug) {
++		return;                 /* LEMX: stackshots come here too, whatever the switch says */
++	}
+ 	start = thread->machine.intmask_timestamp;
+ 	if (start != 0) {
+ 		now = ml_get_timebase();
+diff --git a/osfmk/arm/proc_reg.h b/osfmk/arm/proc_reg.h
+index c5921ce..47fb7e6 100644
+--- a/osfmk/arm/proc_reg.h
++++ b/osfmk/arm/proc_reg.h
+@@ -94,7 +94,11 @@
+ #define __ARM_COHERENT_CACHE__     1
+ #define __ARM_DEBUG__              7
+ #define __ARM_USER_PROTECT__       1
++#if defined(ARM_BOARD_CONFIG_MT6739)
++#define __ARM_TIME__               1       /* the generic timer is the decrementer */
++#else
+ #define __ARM_TIME_TIMEBASE_ONLY__ 1
++#endif
+ 
+ #elif defined (APPLETYPHOON)
+ #define __ARM_ARCH__                 8
+@@ -412,9 +416,15 @@
+ 
+ #define L2_CSIZE        __ARM_L2CACHE_SIZE_LOG__ /* cache size as 1<<MMU_CSIZE */
+ #define L2_CLINE        6                        /* cache line size as 1<<MMU_CLINE (64) */
++#if defined(ARM_BOARD_CONFIG_MT6739)
++#define L2_NWAY         4                        /* Cortex-A53: 16 ways */
++#define L2_I7SET        6
++#define L2_I7WAY        28
++#else
+ #define L2_NWAY         3                        /* set associativity 1<<MMU_NWAY (8) */
+ #define L2_I7SET        6                        /* cp15 c7 set incrementer 1<<MMU_I7SET */
+ #define L2_I7WAY        29                       /* cp15 c7 way incrementer 1<<MMU_I7WAY */
++#endif
+ #define L2_I9WAY        29                       /* cp15 c9 way incrementer 1<<MMU_I9WAY */
+ 
+ #define L2_SWAY         (L2_CSIZE - L2_NWAY)     /* set size 1<<MMU_SWAY */
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 4d3aec1..62989ad 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -352,3 +352,7 @@ osfmk/corecrypto/ccsha2/src/ccsha256_ltc_compress.c	standard
+ osfmk/corecrypto/ccsha2/src/ccsha256_ltc_di.c	standard
+ 
+ osfmk/prng/prng_random.c	standard
++
++osfmk/minicrypto/mc_digests.c	standard
++osfmk/minicrypto/mc_aes.c	standard
++osfmk/minicrypto/mc_provider.c	standard
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 163b909..4c1e689 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -121,12 +121,24 @@ extern void serial_putc(char);
+ 
+ static void _serial_putc(int, int, int);
+ 
++#ifdef ARM_BOARD_CONFIG_MT6739
++/* the watch: what the screen shows goes into the kept log too (pe_serial.c) */
++static void
++_vc_and_log_putc(int a, int b, int c)
++{
++	serial_putc((char)c);
++	vcputc(a, b, c);
++}
++#else
++#define _vc_and_log_putc vcputc
++#endif
++
+ SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
+ 	{
+ 		.putc = _serial_putc, .getc = _serial_getc,
+ 	},
+ 	{
+-		.putc = vcputc, .getc = vcgetc,
++		.putc = _vc_and_log_putc, .getc = vcgetc,
+ 	},
+ };
+ 
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 6a2131c..7f48403 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1762,7 +1762,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+ 				break;
+ 			case 32:
+ 				for (col = 0; col < 8; col++)
+-					where[col] = ~where[col];
++					where[col] = where[col] ^ 0x00ffffff;
+ 				break;
+ 		}
+ 		where = (uint32_t*)(((unsigned char*)where)+vinfo.v_rowbytes);
+@@ -1844,6 +1844,13 @@ vc_update_color(int color, boolean_t fore)
+ 	} else {
+ 		vc_color_back = vc_colors[color][vc_color_index_table[vinfo.v_depth]];
+ 	}
++#ifdef ARM_BOARD_CONFIG_MT6739
++	/* the display mixes by the top byte: opaque, or it is not seen */
++	if (vinfo.v_depth == 32) {
++		vc_color_fore |= 0xff000000;
++		vc_color_back |= 0xff000000;
++	}
++#endif
+ }
+ 
+ /*
+diff --git a/osfmk/ipc/mach_kernelrpc.c b/osfmk/ipc/mach_kernelrpc.c
+index 603f841..098b526 100644
+--- a/osfmk/ipc/mach_kernelrpc.c
++++ b/osfmk/ipc/mach_kernelrpc.c
+@@ -327,7 +327,7 @@ _kernelrpc_mach_port_get_attributes_trap(struct _kernelrpc_mach_port_get_attribu
+ #define MACH_PORT_INFO_STACK_LIMIT 80 // current size is 68 == 17 * sizeof(integer_t)
+ 	_Static_assert(sizeof(MACH_PORT_INFO_OUT) < MACH_PORT_INFO_STACK_LIMIT,
+ 	    "mach_port_info_t has grown significantly, reevaluate stack usage");
+-	const mach_msg_type_number_t max_count = (sizeof(MACH_PORT_INFO_OUT) / sizeof(MACH_PORT_INFO_OUT[0]));
++	enum { max_count = (sizeof(MACH_PORT_INFO_OUT) / sizeof(MACH_PORT_INFO_OUT[0])) };
+ 	typeof(MACH_PORT_INFO_OUT[0]) info[max_count];
+ 
+ 	/*
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 4cbd102..7aa75a8 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -528,6 +528,44 @@ out:
+  *	Returns:
+  *		KERN_SUCCESS if exception is handled by any of the handlers.
+  */
++#include <vm/vm_shared_region.h>
++#ifdef ARM_BOARD_CONFIG_MT6739
++/* LEMX: a program's fatal exception on the console, with the way there (tools/ucrash.py gives the addresses names) */
++extern char *proc_name_address(void *p);
++extern int proc_pid(void *p);
++static void
++lemx_say_crash(exception_type_t exception, mach_exception_data_t code, mach_msg_type_number_t n)
++{
++	thread_t thread = current_thread();
++	struct arm_saved_state *r = get_user_regs(thread);
++	uint32_t at, pair[2];
++
++	if (thread->task == kernel_task || thread->task->bsd_info == NULL || r == NULL ||
++	    exception == EXC_RESOURCE || exception == EXC_GUARD || exception == EXC_CORPSE_NOTIFY) {
++		return;
++	}
++	/* how far the shared cache is moved, and where the program itself is */
++	uint32_t slide = 0;
++	vm_shared_region_t region = vm_shared_region_get(thread->task);
++	if (region != NULL) {
++		slide = region->sr_slide_info.slide;
++		vm_shared_region_deallocate(region);
++	}
++	printf("UCRASH slide=%x %s[%d] exception %d code 0x%llx 0x%llx pc %08x lr %08x r0 %08x r1 %08x r2 %08x r3 %08x:",
++	    slide, proc_name_address(thread->task->bsd_info), proc_pid(thread->task->bsd_info), exception, n > 0 ? code[0] : 0, n > 1 ? code[1] : 0,
++	    r->pc, r->lr, r->r[0], r->r[1], r->r[2], r->r[3]);
++	at = r->r[7];
++	for (int i = 0; i < 24 && at != 0 && !(at & 3) && copyin((user_addr_t)at, (char *)pair, sizeof(pair)) == 0; i++) {
++		printf(" %08x", pair[1]);
++		if (pair[0] <= at) {
++			break;
++		}
++		at = pair[0];
++	}
++	printf("\n");
++}
++#endif
++
+ kern_return_t
+ exception_triage(
+ 	exception_type_t        exception,
+@@ -535,6 +573,9 @@ exception_triage(
+ 	mach_msg_type_number_t  codeCnt)
+ {
+ 	thread_t thread = current_thread();
++#ifdef ARM_BOARD_CONFIG_MT6739
++	lemx_say_crash(exception, code, codeCnt);
++#endif
+ #if __has_feature(ptrauth_calls)
+ 	/*
+ 	 * If it is a ptrauth violation, then check if the task has the TF_PAC_EXC_FATAL
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 36a97ec..1418c3d 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -578,6 +578,10 @@ kernel_bootstrap_thread(void)
+ 
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
++	{
++		extern void minicrypto_init(void);
++		minicrypto_init();      /* LEMX: in place of the corecrypto kext */
++	}
+ 	PE_init_iokit();
+ #endif
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index bf3b6d3..6a5cfc2 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1376,6 +1376,9 @@ extern void patch_low_glo_vm_page_info(void *, void *, uint32_t);
+ unsigned int vm_first_phys_ppnum = 0;
+ #endif
+ 
++/* the watch: 0x54400000 its kept console, 0x54600000 ATF, which nobody else may touch */
++#define LEMX_HOLE_START 0x54400000u
++#define LEMX_HOLE_END   0x54800000u
+ void vm_page_release_startup(vm_page_t mem);
+ void
+ pmap_startup(
+@@ -1571,7 +1574,7 @@ pmap_startup(
+ 		if (fill) {
+ 			fillPage(phys_page, fillval);
+ 		}
+-		if (vm_himemory_mode) {
++		if (vm_himemory_mode && !(phys_page >= LEMX_HOLE_START >> PAGE_SHIFT && phys_page < LEMX_HOLE_END >> PAGE_SHIFT)) {
+ 			vm_page_release_startup(&vm_pages[i]);
+ 		}
+ 	}
+@@ -1579,7 +1582,13 @@ pmap_startup(
+ 
+ 	if (!vm_himemory_mode) {
+ 		do {
+-			vm_page_release_startup(&vm_pages[--i]);
++			--i;
++			/* LEMX: not the firmware's memory in the middle of ours (arm_vm_init.c); it counts as wired */
++			if (VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]) >= LEMX_HOLE_START >> PAGE_SHIFT &&
++			    VM_PAGE_GET_PHYS_PAGE(&vm_pages[i]) < LEMX_HOLE_END >> PAGE_SHIFT) {
++				continue;
++			}
++			vm_page_release_startup(&vm_pages[i]);
+ 		} while (i != 0);
+ 	}
+ 
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index b35a029..c4a3845 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -274,6 +274,10 @@ pe_arm_get_soc_revision(void)
+ 
+ extern void     fleh_fiq_generic(void);
+ 
++#if defined(ARM_BOARD_CLASS_MT6739)
++extern void     mt6739_init_interrupts(vm_offset_t gicd, vm_offset_t gicr);
++#endif
++
+ 
+ #if defined(ARM_BOARD_CLASS_T7000)
+ static struct tbd_ops    t7000_funcs = {NULL, NULL, NULL};
+@@ -691,6 +695,16 @@ pe_arm_init_timer(void *args)
+ 		tbd_funcs = &t7000_funcs;
+ 	} else
+ #endif
++#if defined(ARM_BOARD_CLASS_MT6739)
++	if (!strcmp(gPESoCDeviceType, "mt6739-io")) {
++		/* the decrementer is the CPU's own (__ARM_TIME__), its interrupt the GIC's */
++		static int gic_ready;
++		if (!gic_ready) {
++			gic_ready = 1;
++			mt6739_init_interrupts(pic_base, timer_base);
++		}
++	} else
++#endif
+ #if defined(ARM_BOARD_CLASS_S7002)
+ 	if (!strcmp(gPESoCDeviceType, "s7002-io")) {
+ #ifdef ARM_BOARD_WFE_TIMEOUT_NS
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 0d8ffef..bac7e5d 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -813,6 +813,54 @@ SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) pi3_uart_serial_funct
+ #endif /* PI3_UART */
+ /*****************************************************************************/
+ 
++#ifdef ARM_BOARD_CLASS_MT6739
++/*
++ * The serial port, by the "uart0" node's "compatible":
++ *   arm,pl011         QEMU's virt board
++ *   linux,ramoops     the watch: no port is wired out, so what is said goes into the memory Linux's ramoops keeps its
++ *                     console in. It outlives a watchdog reset; Android then has it as /sys/fs/pstore/console-ramoops.
++ */
++static vm_offset_t mt_uart;
++static vm_size_t mt_uart_size;
++static int mt_ram;
++struct mt_ramlog { volatile uint32_t sig, start, size; volatile uint8_t data[]; };
++#define MT_RAMLOG_SIG   0x43474244
++static int  mt_uart_tr0(void) { return mt_ram || !(*(volatile uint32_t *)(mt_uart + 0x18) & 0x20); }
++extern void lemxusb_log(int c);         /* bsd/dev/lemxusb.c */
++static void mt_uart_td0(int c)
++{
++	lemxusb_log(c);
++	if (mt_ram) {
++		struct mt_ramlog *log = (struct mt_ramlog *)mt_uart;
++		uint32_t room = (uint32_t)(mt_uart_size - sizeof(*log)), at = log->start;
++
++		if (at >= room) {
++			at = 0;
++		}
++		log->data[at++] = (uint8_t)c;
++		log->start = at == room ? 0 : at;
++		if (log->size < room) {
++			log->size = log->size + 1;
++		}
++	} else {
++		*(volatile uint32_t *)mt_uart = (uint32_t)c & 0xff;
++	}
++}
++static int  mt_uart_rr0(void) { return !mt_ram && !(*(volatile uint32_t *)(mt_uart + 0x18) & 0x10); }
++static int  mt_uart_rd0(void) { return *(volatile uint32_t *)mt_uart & 0xff; }
++static void mt_uart_init(void) { }
++
++SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) mt_uart_serial_functions =
++{
++	.uart_init = mt_uart_init,
++	.uart_set_baud_rate = NULL,
++	.tr0 = mt_uart_tr0,
++	.td0 = mt_uart_td0,
++	.rr0 = mt_uart_rr0,
++	.rd0 = mt_uart_rd0
++};
++#endif /* ARM_BOARD_CLASS_MT6739 */
++
+ static void
+ register_serial_functions(struct pe_serial_functions *fns)
+ {
+@@ -859,6 +907,23 @@ serial_init(void)
+ 		return 0;
+ 	}
+ 
++#ifdef ARM_BOARD_CLASS_MT6739
++	if (DTFindEntry("name", "uart0", &entryP) == kSuccess) {
++		char *compat = NULL;
++
++		DTGetProperty(entryP, "reg", (void **)&reg_prop, &prop_size);
++		mt_uart_size = *(reg_prop + 1);
++		mt_uart = ml_io_map(soc_base + *reg_prop, mt_uart_size);
++		if (DTGetProperty(entryP, "compatible", (void **)&compat, &prop_size) == kSuccess) {
++			mt_ram = !strcmp(compat, "linux,ramoops");
++		}
++		register_serial_functions(&mt_uart_serial_functions);
++		mt_uart_init();
++		uart_initted = 1;
++		return 1;
++	}
++#endif /* ARM_BOARD_CLASS_MT6739 */
++
+ #ifdef PI3_UART
+ 	if (DTFindEntry("name", "gpio", &entryP) == kSuccess) {
+ 		DTGetProperty(entryP, "reg", (void **)&reg_prop, &prop_size);
+diff --git a/pexpert/conf/files.arm b/pexpert/conf/files.arm
+index f687f7c..a82b9a3 100644
+--- a/pexpert/conf/files.arm
++++ b/pexpert/conf/files.arm
+@@ -4,3 +4,4 @@ pexpert/arm/pe_init.c                standard
+ pexpert/arm/pe_kprintf.c             standard
+ pexpert/arm/pe_serial.c              standard
+ pexpert/arm/pe_consistent_debug.c    standard
++pexpert/arm/pe_mt6739.c               standard
+diff --git a/pexpert/pexpert/arm/Makefile b/pexpert/pexpert/arm/Makefile
+index 86386e4..b9af194 100644
+--- a/pexpert/pexpert/arm/Makefile
++++ b/pexpert/pexpert/arm/Makefile
+@@ -16,6 +16,7 @@ DATAFILES = \
+ 	protos.h \
+ 	S3cUART.h \
+ 	S7002.h \
++	MT6739.h \
+ 	T8002.h
+ 
+ INSTALL_MD_LIST	= ${DATAFILES}
+diff --git a/pexpert/pexpert/arm/board_config.h b/pexpert/pexpert/arm/board_config.h
+index 0cad924..7c5ac2b 100644
+--- a/pexpert/pexpert/arm/board_config.h
++++ b/pexpert/pexpert/arm/board_config.h
+@@ -34,4 +34,14 @@
+ #define PEXPERT_NO_3X_IMAGES    1
+ #endif  /* ARM_BOARD_CONFIG_T8004 */
+ 
++#ifdef ARM_BOARD_CONFIG_MT6739
++/* MediaTek MT6739: Cortex-A53 in AArch32, run as an ARMv7-A core; GICv3, generic timer, 8250-like UART */
++#define ARMA7
++#include <pexpert/arm/MT6739.h>
++#define ARM_BOARD_WFE_TIMEOUT_NS 1000
++#define __ARM_L2CACHE_SIZE_LOG__ 19
++#define ARM_BOARD_CLASS_MT6739
++#define PEXPERT_NO_3X_IMAGES    1
++#endif  /* ARM_BOARD_CONFIG_MT6739 */
++
+ #endif /* ! _PEXPERT_ARM_BOARD_CONFIG_H */
+diff --git a/tools/lldbmacros/plugins/iosspeedtracer.sh b/tools/lldbmacros/plugins/iosspeedtracer.sh
+index 9f57eaa..7b8176c 100755
+--- a/tools/lldbmacros/plugins/iosspeedtracer.sh
++++ b/tools/lldbmacros/plugins/iosspeedtracer.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ 
+ TMPFILE=$(mktemp /var/tmp/iosspeedtracer-$$-XXXXXX)
+ TMPFILE2=$(mktemp /var/tmp/iosspeedtracer2-$$-XXXXXX)
+diff --git a/tools/tests/execperf/test.sh b/tools/tests/execperf/test.sh
+index 810fa9c..061ce6c 100755
+--- a/tools/tests/execperf/test.sh
++++ b/tools/tests/execperf/test.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ 
+ EXECUTABLES="exit.nodyld \
+         exit.nopie.dyld-but-no-Libsystem exit.pie.dyld-but-no-Libsystem \
+diff --git a/tools/trace/ios_trace_ipc.sh b/tools/trace/ios_trace_ipc.sh
+index 90c1705..80fe9a9 100755
+--- a/tools/trace/ios_trace_ipc.sh
++++ b/tools/trace/ios_trace_ipc.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ #
+ # Initiate tracing
+ CODE_MACH_KMSG_INFO=0x1200028
+diff --git a/tools/xcrun_cache.sh b/tools/xcrun_cache.sh
+index ccd065a..16b2050 100755
+--- a/tools/xcrun_cache.sh
++++ b/tools/xcrun_cache.sh
+@@ -1,4 +1,4 @@
+-#!/bin/sh
++#!/bin/bash
+ 
+ #
+ # This shell-script is argument-compatible with xcrun(1) as invoked
